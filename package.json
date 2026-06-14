@@ -1,0 +1,23 @@
+{
+  "name": "autobazar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AUTOBAZAR — O'zbekiston bo'ylab avtomobil bozori platformasi",
+  "engines": {
+    "node": ">=20",
+    "pnpm": ">=9"
+  },
+  "scripts": {
+    "dev": "pnpm -r --parallel dev",
+    "dev:backend": "pnpm --filter @autobazar/backend dev",
+    "dev:admin": "pnpm --filter @autobazar/admin dev",
+    "build": "pnpm -r build",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "db:migrate": "pnpm --filter @autobazar/backend prisma:migrate",
+    "db:seed": "pnpm --filter @autobazar/backend prisma:seed"
+  },
+  "devDependencies": {
+    "prettier": "^3.3.3"
+  }
+}

@@ -1,0 +1,517 @@
+// AUTOBAZAR — Prisma schema
+// Qoidalar: UUID id, soft delete (deletedAt), timestamps, indexlar, shifrlangan sirlar.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────
+
+enum Role {
+  SUPERADMIN
+  ADMIN
+  OPERATOR
+  USER
+}
+
+enum ListingStatus {
+  DRAFT
+  PENDING_PAYMENT
+  PAID
+  PENDING_REVIEW
+  APPROVED
+  PUBLISHED
+  REJECTED
+  ARCHIVED
+  PAYMENT_FAILED
+  SOLD
+}
+
+enum ListingSource {
+  BOT
+  SCRAPER
+  ADMIN
+}
+
+// Karta-kartaga to'lov holati
+enum PaymentStatus {
+  CREATED
+  AWAITING_CONFIRMATION
+  PAID
+  REJECTED
+  CANCELLED
+  REFUNDED
+}
+
+enum SmsStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  FAILED
+  OPTED_OUT
+}
+
+enum ScrapeSourceType {
+  GROUP
+  CHANNEL
+}
+
+// Manba maqsadi — qaysi parser ishlatiladi
+enum ScrapeSourcePurpose {
+  CAR_SALE // avto-sotuv e'lonlari → Listing
+  TAXI // shaharlararo taksi e'lonlari → RidePost + Lead
+}
+
+enum TelegramSessionStatus {
+  PENDING_CODE
+  PENDING_PASSWORD
+  ACTIVE
+  EXPIRED
+  ERROR
+}
+
+// Sessiya maqsadi — qaysi monitoring uchun ishlatiladi (alohida akkaunt izolyatsiyasi)
+enum TelegramSessionPurpose {
+  GENERAL
+  CAR_SALE
+  TAXI
+}
+
+enum GrowthTaskStatus {
+  SCHEDULED
+  RUNNING
+  DONE
+  FAILED
+}
+
+// Online xizmat mijozi holati
+enum ServiceClientStatus {
+  ACTIVE // amalda
+  EXPIRING // tugashiga oz qoldi
+  EXPIRED // muddati o'tgan
+  RENEWED // yangilangan
+  CANCELLED
+}
+
+enum ReminderChannel {
+  SMS
+  BOT
+}
+
+// ─────────────────────────────────────────────────────────────
+// USERS & AUTH
+// ─────────────────────────────────────────────────────────────
+
+model User {
+  id         String    @id @default(uuid())
+  email      String?   @unique // admin login uchun
+  password   String? // bcrypt hash (faqat admin/operator)
+  name       String?
+  telegramId String?   @unique // bot foydalanuvchisi
+  phoneEnc   String? // shifrlangan telefon (at-rest)
+  phoneHash  String?   @unique // dedupe/lookup uchun hash
+  role       Role      @default(USER)
+  optOutAt   DateTime? // STOP yuborgan vaqt
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  deletedAt  DateTime?
+
+  listings      Listing[]
+  refreshTokens RefreshToken[]
+  auditLogs     AuditLog[]
+
+  @@index([role])
+  @@index([phoneHash])
+  @@index([createdAt])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique // refresh token sha256 hash
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// DASHBOARD-MANAGED CONFIG (shifrlangan)
+//   bot token, channel id, karta raqami, SMS gateway — hammasi shu yerda.
+// ─────────────────────────────────────────────────────────────
+
+model Setting {
+  id        String   @id @default(uuid())
+  key       String   @unique // masalan: telegram.botToken, payment.cardNumber
+  value     String? // shifrlangan (encrypted=true bo'lsa) yoki ochiq
+  encrypted Boolean  @default(false)
+  category  String   @default("general") // telegram | payment | sms | growth | general
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+
+  @@index([category])
+}
+
+// Kill-switch / feature toggle (scrape/sms/growth/publish ...)
+model FeatureFlag {
+  id        String   @id @default(uuid())
+  key       String   @unique // scraper.enabled, sms.enabled, growth.enabled, publish.enabled
+  enabled   Boolean  @default(true)
+  updatedAt DateTime @updatedAt
+
+  @@index([key])
+}
+
+// Telegram MTProto sessiyalar (scraper uchun) — dashboarddan qo'shiladi
+model TelegramSession {
+  id            String                 @id @default(uuid())
+  label         String // inson o'qiy oladigan nom
+  phone         String // +99890...
+  purpose       TelegramSessionPurpose @default(GENERAL)
+  apiId         Int
+  apiHashEnc    String // shifrlangan
+  sessionEnc    String? // shifrlangan StringSession (login tugagach)
+  status        TelegramSessionStatus  @default(PENDING_CODE)
+  phoneCodeHash String? // login oqimi vaqtinchalik
+  lastError     String?
+  active        Boolean                @default(false)
+  createdAt     DateTime               @default(now())
+  updatedAt     DateTime               @updatedAt
+
+  @@index([status])
+  @@index([active])
+  @@index([purpose])
+}
+
+// ─────────────────────────────────────────────────────────────
+// LISTINGS
+// ─────────────────────────────────────────────────────────────
+
+model Listing {
+  id           String        @id @default(uuid())
+  userId       String?
+  user         User?         @relation(fields: [userId], references: [id])
+  source       ListingSource @default(SCRAPER)
+  make         String?
+  model        String?
+  year         Int?
+  price        Decimal?      @db.Decimal(14, 2)
+  currency     String        @default("USD")
+  region       String?
+  mileage      Int?
+  description  String?
+  // Avto-bozor strukturali maydonlar
+  color        String? // rangi
+  fuelType     String? // benzin | dizel | gaz | elektro | gibrid
+  transmission String? // avtomat | mexanik
+  position     String? // kompektatsiya / pozitsiya
+  condition    String? // holati / kraska
+  isSold       Boolean       @default(false) // "Sotildi" belgisi
+  status       ListingStatus @default(DRAFT)
+  paidAt       DateTime?
+  publishedAt  DateTime?
+  channelMsgId String?
+  contactPhone String? // e'londa ochiq berilgan bo'lsa
+  rawText      String? // scraper xom matni
+  dedupeHash   String?       @unique // takror e'lon oldini olish
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  deletedAt    DateTime?
+
+  photos   Photo[]
+  payments Payment[]
+
+  @@index([status])
+  @@index([region])
+  @@index([make])
+  @@index([createdAt])
+  @@index([region, make, status])
+  @@index([userId])
+}
+
+model Photo {
+  id        String  @id @default(uuid())
+  listingId String
+  listing   Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  url       String
+  order     Int     @default(0)
+
+  @@index([listingId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// PAYMENTS — KARTA-KARTAGA (P2P o'tkazma + chek + admin tasdiq)
+// ─────────────────────────────────────────────────────────────
+
+model Payment {
+  id             String        @id @default(uuid())
+  listingId      String
+  listing        Listing       @relation(fields: [listingId], references: [id])
+  amount         Decimal       @db.Decimal(14, 2)
+  currency       String        @default("UZS")
+  cardNumber     String // o'tkazma qilinadigan karta (snapshot, maskirovka)
+  status         PaymentStatus @default(CREATED)
+  receiptUrl     String? // chek/skrinshot
+  payerNote      String?
+  senderCardLast4 String?
+  confirmedById  String? // tasdiqlagan admin
+  confirmedAt    DateTime?
+  rejectedReason String?
+  idempotencyKey String        @unique
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([status])
+  @@index([listingId])
+  @@index([createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+// SMS ENGINE
+// ─────────────────────────────────────────────────────────────
+
+model SmsTemplate {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  text      String
+  order     Int      @default(0)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model SmsSequence {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  steps     Json // [{order, templateId, delayHours, condition}]
+  stopOn    Json? // ["joined_bot+paid","opt_out"]
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model SmsLog {
+  id         String    @id @default(uuid())
+  phoneHash  String // raw raqam saqlanmaydi
+  templateId String?
+  campaignId String?
+  status     SmsStatus @default(QUEUED)
+  error      String?
+  sentAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([phoneHash, templateId, campaignId])
+  @@index([status])
+  @@index([phoneHash])
+}
+
+model OptOut {
+  id        String   @id @default(uuid())
+  phoneHash String   @unique
+  reason    String?
+  createdAt DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────
+// SCRAPER
+// ─────────────────────────────────────────────────────────────
+
+model ScrapeSource {
+  id            String              @id @default(uuid())
+  type          ScrapeSourceType
+  purpose       ScrapeSourcePurpose @default(CAR_SALE)
+  ref           String // @username yoki id
+  title         String?
+  lastSeenMsgId Int                 @default(0)
+  active        Boolean             @default(true)
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  rides RidePost[]
+
+  @@unique([type, ref])
+  @@index([active])
+  @@index([purpose])
+}
+
+// ─────────────────────────────────────────────────────────────
+// MONITORING — shaharlararo taksi e'lonlari (sessiya orqali)
+// ─────────────────────────────────────────────────────────────
+
+model RidePost {
+  id         String        @id @default(uuid())
+  sourceId   String?
+  source     ScrapeSource? @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  // Marshrut — qayerdan qayerga
+  fromCity   String?
+  toCity     String?
+  fromArea   String? // tuman/mahalla (aniqroq)
+  toArea     String?
+  // Qachon
+  departAt   DateTime? // aniq vaqt aniqlansa
+  departText String? // "ertaga 14:00", "hozir", "kechqurun"
+  // Mashina + tafsilot
+  carModel   String?
+  seats      Int?
+  price      Decimal?      @db.Decimal(14, 2)
+  currency   String        @default("UZS")
+  direction  String? // "PASSENGER" | "PARCEL" | "DRIVER_OFFER" | "PASSENGER_REQUEST"
+  // Aloqa
+  phoneEnc   String? // shifrlangan
+  phoneHash  String?
+  // Manba
+  rawText    String?
+  dedupeHash String        @unique
+  postedAt   DateTime? // Telegram xabar sanasi
+  confidence Float         @default(0)
+  createdAt  DateTime      @default(now())
+
+  leadId String?
+  lead   Lead?   @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
+  @@index([fromCity, toCity])
+  @@index([phoneHash])
+  @@index([sourceId])
+  @@index([createdAt])
+  @@index([departAt])
+}
+
+// Yig'ilgan kontaktlar (reklama SMS targeti)
+model Lead {
+  id            String    @id @default(uuid())
+  phoneEnc      String // shifrlangan raw raqam
+  phoneHash     String    @unique
+  name          String?
+  // Eng so'nggi profil (mukammal data)
+  lastFromCity  String?
+  lastToCity    String?
+  carModel      String?
+  ridePostCount Int       @default(0)
+  sourceRef     String? // qaysi guruhda ko'rilgan
+  // A'zolik — SMS qaytarmaslik uchun
+  joinedBot     Boolean   @default(false)
+  joinedGroup   Boolean   @default(false)
+  optOut        Boolean   @default(false)
+  // Reklama SMS holati
+  lastAdSmsAt   DateTime?
+  adSmsCount    Int       @default(0)
+  firstSeenAt   DateTime  @default(now())
+  lastSeenAt    DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+
+  rides RidePost[]
+
+  @@index([joinedBot])
+  @@index([joinedGroup])
+  @@index([optOut])
+  @@index([lastAdSmsAt])
+  @@index([lastSeenAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+// GROWTH (HALOL)
+// ─────────────────────────────────────────────────────────────
+
+model GrowthTask {
+  id           String           @id @default(uuid())
+  channelMsgId String?
+  type         String // cross_post | pin_rotation | schedule
+  status       GrowthTaskStatus @default(SCHEDULED)
+  scheduledAt  DateTime?
+  meta         Json?
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@index([status])
+  @@index([scheduledAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+// ONLINE XIZMATLAR (CRM) — sug'urta, ishonchnoma, tanirovka, mygov...
+// ─────────────────────────────────────────────────────────────
+
+model ServiceType {
+  id              String   @id @default(uuid())
+  name            String // "Avto sug'urta (OSAGO)", "Ishonchnoma", "Tanirovka ruxsatnoma"
+  slug            String   @unique // osago | ishonchnoma | tanirovka | mygov
+  description     String?
+  defaultDays     Int      @default(365) // standart amal muddati (kun)
+  price           Decimal? @db.Decimal(14, 2)
+  reminderDays    Json     @default("[7,3,1]") // tugashdan necha kun oldin eslatma
+  smsTemplate     String? // eslatma SMS matni ({name},{service},{days},{date})
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  clients ServiceClient[]
+
+  @@index([active])
+}
+
+model ServiceClient {
+  id            String              @id @default(uuid())
+  serviceTypeId String
+  serviceType   ServiceType         @relation(fields: [serviceTypeId], references: [id])
+  fullName      String
+  phoneEnc      String // shifrlangan
+  phoneHash     String // dedupe/lookup
+  carInfo       String? // mashina ma'lumoti (ixtiyoriy)
+  plateNumber   String? // davlat raqami
+  amount        Decimal?            @db.Decimal(14, 2)
+  startDate     DateTime            @default(now())
+  endDate       DateTime // muddat tugashi — eslatma shu asosida
+  status        ServiceClientStatus @default(ACTIVE)
+  note          String?
+  createdById   String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  reminders ReminderLog[]
+
+  @@index([serviceTypeId])
+  @@index([status])
+  @@index([endDate])
+  @@index([phoneHash])
+}
+
+model ReminderLog {
+  id        String          @id @default(uuid())
+  clientId  String
+  client    ServiceClient   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  channel   ReminderChannel
+  daysBefore Int // necha kun qolganda yuborilgan
+  sentAt    DateTime        @default(now())
+  success   Boolean         @default(true)
+  error     String?
+
+  @@unique([clientId, channel, daysBefore]) // takror yubormaslik
+  @@index([clientId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// AUDIT LOG (pul/publish/config harakatlari)
+// ─────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id])
+  action    String // payment.confirm, listing.publish, config.update, killswitch.toggle
+  entity    String? // listing | payment | setting
+  entityId  String?
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  @@index([action])
+  @@index([entity, entityId])
+  @@index([createdAt])
+}
