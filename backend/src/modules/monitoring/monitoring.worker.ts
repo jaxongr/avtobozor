@@ -128,8 +128,12 @@ export class MonitoringWorker implements OnModuleInit, OnModuleDestroy {
 
     const proxy = await this.sessions.getProxyOptions();
     const client = new TelegramClient(new StringSession(creds.session), creds.apiId, creds.apiHash, {
-      connectionRetries: 5,
+      connectionRetries: 10,
+      retryDelay: 2000,
+      timeout: 60, // uzoq server (latency) uchun so'rov timeout 60s
+      requestRetries: 8,
       floodSleepThreshold: 120,
+      useWSS: false,
       ...(proxy ? { proxy: proxy as never } : {}),
     });
     await client.connect();
@@ -184,8 +188,8 @@ export class MonitoringWorker implements OnModuleInit, OnModuleDestroy {
     for (const [chatId, title] of chatTitles) {
       if (!this.runners.includes(runner)) break;
       try {
-        // Chuqurroq: guruhdan oxirgi 300 xabar, sana bilan to'xtaydi
-        const messages = await client.getMessages(chatId, { limit: 300 });
+        // Guruhdan oxirgi 60 xabar (server latency — ko'p so'rov TIMEOUT beradi)
+        const messages = await client.getMessages(chatId, { limit: 60 });
         for (const msg of messages) {
           if (msg.date && msg.date < cutoffSec) break; // 2 kundan eski — to'xta
           const text = msg.message;

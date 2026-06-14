@@ -76,7 +76,9 @@ export class TelegramSessionService {
 
     const proxy = await this.getProxyOptions();
     const client = new TelegramClient(new StringSession(''), apiId, apiHash, {
-      connectionRetries: 3,
+      connectionRetries: 8,
+      timeout: 60,
+      requestRetries: 8,
       ...(proxy ? { proxy: proxy as never } : {}),
     });
     await client.connect();
@@ -234,7 +236,7 @@ export class TelegramSessionService {
       new StringSession(this.crypto.decrypt(row.sessionEnc)),
       row.apiId,
       apiHash,
-      { connectionRetries: 3, ...(proxy ? { proxy: proxy as never } : {}) },
+      { connectionRetries: 8, timeout: 60, requestRetries: 8, ...(proxy ? { proxy: proxy as never } : {}) },
     );
     await client.connect();
     try {
